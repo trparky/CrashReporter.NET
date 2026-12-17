@@ -11,7 +11,7 @@ namespace CrashReporterDotNET.DrDump
 
         public PrivateData PrivateData { get; set; }
 
-        public SendAnonymousReportCompletedEventArgs SendAnonymousReportResult { get; set; }
+        public DrDumpService.SendAnonymousReportCompletedEventArgs SendAnonymousReportResult { get; set; }
 
         private static ExceptionInfo ConvertToExceptionInfo(Exception e, bool anonymous)
         {

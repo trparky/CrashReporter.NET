@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Deployment.Application;
 using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.IO;
@@ -10,6 +9,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Threading;
 using System.Web;
+using System.Text.Json;
 using System.Windows.Forms;
 using CrashReporterDotNET.DrDump;
 using Application = System.Windows.Forms.Application;
@@ -132,15 +132,16 @@ namespace CrashReporterDotNET
         /// </summary>
         public void SaveFailedReport()
         {
-            var serializer = new System.Runtime.Serialization.Formatters.Binary.BinaryFormatter();
-            var fileName = $"failed-report-{DateTime.Now.ToString("yyyy-MM-ddTHH_mm_ss")}.bin";
+            var fileName = $"failed-report-{DateTime.Now.ToString("yyyy-MM-ddTHH_mm_ss")}.json";
             var fileInfo = new FileInfo(Path.Combine(tempDirectory.FullName, fileName));
             if (!tempDirectory.Exists)
                 tempDirectory.Create();
-            using (var fileStream = File.Create(fileInfo.FullName))
+            var savedReport = new
             {
-                serializer.Serialize(fileStream, new LoadFailedReportResult() { Exception = Exception, ScreenShot = ScreenShotBinary });
-            }
+                ExceptionMessage = Exception?.ToString(),
+                ScreenShot = ScreenShotBinary
+            };
+            File.WriteAllText(fileInfo.FullName, JsonSerializer.Serialize(savedReport));
         }
         /// <summary>
         /// Retries any previously failed report silently. If the first fails, it will stop.
@@ -194,20 +195,35 @@ namespace CrashReporterDotNET
 
         private LoadFailedReportResult SelectFailedReport(FileInfo fileInfo)
         {
-            var serializer = new System.Runtime.Serialization.Formatters.Binary.BinaryFormatter();
-            LoadFailedReportResult? deserializedObject;
-            using (var stream = fileInfo.OpenRead())
+            try
             {
-                deserializedObject = serializer.Deserialize(stream) as LoadFailedReportResult?;
+                using var document = JsonDocument.Parse(File.ReadAllText(fileInfo.FullName));
+                var root = document.RootElement;
+                var exceptionMessage = root.TryGetProperty("ExceptionMessage", out var messageElement)
+                    ? messageElement.GetString()
+                    : "A previously failed crash report could not be restored.";
+                byte[] screenShot = null;
+                if (root.TryGetProperty("ScreenShot", out var screenShotElement)
+                    && screenShotElement.ValueKind == JsonValueKind.Array)
+                {
+                    var bytes = new List<byte>();
+                    foreach (var value in screenShotElement.EnumerateArray())
+                        bytes.Add(value.GetByte());
+                    screenShot = bytes.ToArray();
+                }
+
+                return new LoadFailedReportResult
+                {
+                    Exception = new Exception(exceptionMessage),
+                    ScreenShot = screenShot,
+                    FileInfo = fileInfo
+                };
             }
-            if (deserializedObject == null)
+            catch (Exception)
             {
                 fileInfo.Delete();
                 return default(LoadFailedReportResult);
             }
-            var result = deserializedObject.Value;
-            result.FileInfo = fileInfo;
-            return result;
         }
 
         /// <summary>
@@ -241,9 +257,7 @@ namespace CrashReporterDotNET
             }
 
             ApplicationTitle = !string.IsNullOrEmpty(appTitle) ? appTitle : mainAssembly.GetName().Name;
-            ApplicationVersion = ((Type.GetType("Mono.Runtime") == null) && ApplicationDeployment.IsNetworkDeployed)
-                ? ApplicationDeployment.CurrentDeployment.CurrentVersion.ToString()
-                : mainAssembly.GetName().Version.ToString();
+            ApplicationVersion = mainAssembly.GetName().Version.ToString();
             try
             {
                 if (CaptureScreen)
