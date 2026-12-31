@@ -18,6 +18,12 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
+      # Pin the CI SDK without imposing this requirement on local Visual Studio installations.
+      - name: Select .NET 10 SDK for CI
+        shell: pwsh
+        run: |
+          '{"sdk":{"version":"10.0.100","rollForward":"latestFeature","allowPrerelease":false}}' | Set-Content -Path global.json -Encoding utf8
+          dotnet --version
       - name: Restore
         run: dotnet restore CrashReporter.NET.sln
       - name: Build
