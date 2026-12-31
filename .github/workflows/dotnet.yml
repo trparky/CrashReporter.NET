@@ -1,4 +1,4 @@
-name: .NET 10 build
+name: .NET 10 build and release
 
 on:
   push:
@@ -12,17 +12,134 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      release_title: ${{ steps.version.outputs.release_title }}
 
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
+
+      # Only CI pins the SDK; local Visual Studio installations remain unrestricted.
+      - name: Select .NET 10 SDK for CI
+        shell: pwsh
+        run: |
+          '{"sdk":{"version":"10.0.100","rollForward":"latestFeature","allowPrerelease":false}}' | Set-Content -Path global.json -Encoding utf8
+          dotnet --version
+
+      - name: Read release version
+        id: version
+        shell: pwsh
+        run: |
+          $assemblyInfo = Get-Content -LiteralPath 'CrashReporter.NET/Properties/AssemblyInfo.cs' -Raw
+          $pattern = '(?m)^\s*\[assembly:\s*AssemblyFileVersion(?:Attribute)?\s*\(\s*"(?<main>[0-9]+\.[0-9]+)\.(?<build>[0-9]+)\.(?<revision>[0-9]+)"\s*\)\s*\]'
+          $versionMatches = [regex]::Matches($assemblyInfo, $pattern, 'IgnoreCase')
+          if ($versionMatches.Count -ne 1) {
+              throw 'Expected exactly one four-part AssemblyFileVersion.'
+          }
+          $version = $versionMatches[0]
+          $mainVersion = $version.Groups['main'].Value
+          $buildNumber = $version.Groups['build'].Value
+          $revision = $version.Groups['revision'].Value
+          "file_version=$mainVersion.$buildNumber.$revision" >> $env:GITHUB_OUTPUT
+          "release_tag=v$mainVersion.$buildNumber.$revision" >> $env:GITHUB_OUTPUT
+          "release_title=Version $mainVersion Build $buildNumber" >> $env:GITHUB_OUTPUT
+
       - name: Restore
         run: dotnet restore CrashReporter.NET.sln
       - name: Build
         run: dotnet build CrashReporter.NET.sln --configuration Release --no-restore
       - name: Offline smoke tests
         run: dotnet run --project CrashReporterTest/CrashReporterTest.csproj --configuration Release --no-build -- --smoke-test
+
       - name: Pack library
-        run: dotnet pack CrashReporter.NET/CrashReporter.NET.csproj --configuration Release --no-build --output artifacts
+        shell: pwsh
+        env:
+          FILE_VERSION: ${{ steps.version.outputs.file_version }}
+        run: |
+          dotnet pack CrashReporter.NET/CrashReporter.NET.csproj --configuration Release --no-build "-p:PackageVersion=$env:FILE_VERSION" --output artifacts
+
+      - name: Create release ZIP and checksums
+        shell: pwsh
+        run: |
+          $buildDir = Join-Path $env:GITHUB_WORKSPACE 'CrashReporter.NET/bin/Release/net10.0-windows10.0.19041.0'
+          if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'CrashReporter.NET.dll'))) {
+              throw 'The built CrashReporter.NET.dll is missing.'
+          }
+          $staging = Join-Path $env:GITHUB_WORKSPACE 'release-staging'
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+          Copy-Item -Path (Join-Path $buildDir '*') -Destination $staging -Recurse -Force
+          Copy-Item -LiteralPath 'LICENSE' -Destination $staging
+
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE 'artifacts/CrashReporter.NET.zip'
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($staging, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+          $sha1 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA1).Hash
+          $sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+          Set-Content -LiteralPath "${zipPath}.sha1" -Value $sha1 -Encoding ascii
+          Set-Content -LiteralPath "${zipPath}.sha2" -Value $sha256 -Encoding ascii
+          Set-Content -LiteralPath "${zipPath}.sha256" -Value $sha256 -Encoding ascii
+
+          $packages = @(Get-ChildItem -LiteralPath 'artifacts' -Filter '*.nupkg' -File)
+          if ($packages.Count -ne 1) {
+              throw 'Expected exactly one NuGet package.'
+          }
+          $package = $packages[0]
+          $packageHash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash
+          Set-Content -LiteralPath "$($package.FullName).sha256" -Value $packageHash -Encoding ascii
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: CrashReporter.NET-release
+          path: artifacts/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.build.outputs.release_tag }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+      RELEASE_TITLE: ${{ needs.build.outputs.release_title }}
+    steps:
+      - name: Check whether version is already released
+        id: check
+        shell: pwsh
+        run: |
+          $tags = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list existing GitHub releases.' }
+          if ($tags -contains $env:RELEASE_TAG) {
+              Write-Host "Release $env:RELEASE_TAG already exists; leaving it unchanged."
+              'publish=false' >> $env:GITHUB_OUTPUT
+          } else {
+              $refs = @(gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$env:RELEASE_TAG" --jq '.[].ref')
+              if ($LASTEXITCODE -ne 0) { throw 'Could not check the release tag.' }
+              if ($refs -contains "refs/tags/$env:RELEASE_TAG") {
+                  throw "Tag $env:RELEASE_TAG already exists without a release. Review it before publishing."
+              }
+              'publish=true' >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Download verified release assets
+        if: steps.check.outputs.publish == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: CrashReporter.NET-release
+          path: artifacts
+
+      - name: Publish GitHub release
+        if: steps.check.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath 'artifacts' -File | ForEach-Object { $_.FullName })
+          if ($assets.Count -ne 6) { throw 'Expected six verified release assets.' }
+          gh release create "$env:RELEASE_TAG" @assets --repo "$env:GITHUB_REPOSITORY" --title "$env:RELEASE_TITLE" --target "$env:GITHUB_SHA" --generate-notes

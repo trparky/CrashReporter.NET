@@ -14,6 +14,12 @@ dotnet pack CrashReporter.NET/CrashReporter.NET.csproj --configuration Release -
 
 The smoke tests run locally without contacting Doctor Dump or an SMTP server. The library can also be referenced directly from your WinForms or WPF project. The upstream NuGet package is not updated by this repository's build.
 
+## Releases
+
+The GitHub Actions workflow builds, tests and packages every pull request. A successful build on `master` (including a manual workflow run on `master`) creates a GitHub release if the four-part `AssemblyFileVersion` in `CrashReporter.NET/Properties/AssemblyInfo.cs` does not already have a release. For example, `1.6.0.0` produces tag `v1.6.0.0` and title `Version 1.6 Build 0`, following the other projects in this GitHub account.
+
+Each release contains `CrashReporter.NET.zip` (the built library, satellite resources, XML documentation and license), its SHA-1 and SHA-256 checksums, a versioned NuGet package, and the package's SHA-256 checksum. The CI package version is derived from the same four-part assembly file version. Nothing is published to NuGet.org. Increment `AssemblyFileVersion` to create the next release; an existing release is never overwritten.
+
 ## How it works
 
 CrashReporter.NET uses the exception information like stack trace, exception type, message, source, .NET CLR version, OS version and application version to generate the crash report and send it to developer using email. It uses [DoctorDump](https://drdump.com/crash-reporting-system) service to send email to developer. Developers can use their SMTP server to send email too.
